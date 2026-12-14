@@ -366,116 +366,139 @@ return { daily, hourly};
 
 // --- Summary composition ---
 
-export const buildDaySummaries = ({ jma, openMeteo, todayKey, days = DAYS_TO_SYNC}) => {
-const shortReport = (jma || [])[0] || {};
-const weeklyReport = (jma || [])[1] || {};
-const shortWeather = parseShortWeather(shortReport);
-const shortPops = parseShortPops(shortReport);
-const shortTemps = parseShortTemps(shortReport);
-const weekly = parseWeekly(weeklyReport);
-const om = parseOpenMeteo(openMeteo);
-const reportDatetimeRaw = shortReport.reportDatetime || weeklyReport.reportDatetime || '';
-const reportDatetime = typeof reportDatetimeRaw === 'string'? reportDatetimeRaw: '';
+// Normalize provider payloads once. Selection and labeling below use
+// these date-keyed maps without reaching back into either payload.
+const parseForecastSources = (jma, openMeteo) => {
+  const shortReport = (jma || [])[0] || {};
+  const weeklyReport = (jma || [])[1] || {};
+  const shortWeather = parseShortWeather(shortReport);
+  const shortPops = parseShortPops(shortReport);
+  const shortTemps = parseShortTemps(shortReport);
+  const weekly = parseWeekly(weeklyReport);
+  const om = parseOpenMeteo(openMeteo);
+  const reportDatetimeRaw = shortReport.reportDatetime || weeklyReport.reportDatetime || '';
+  const reportDatetime = typeof reportDatetimeRaw === 'string'? reportDatetimeRaw: '';
+  return { shortWeather, shortPops, shortTemps, weekly, om, reportDatetime };
+};
 
-const summaries = [];
-for (let i = 0; i < days; i++) {
-const date = addDaysToKey(todayKey, i);
-const sw = shortWeather.get(date);
-const wk = weekly.weather.get(date);
-const wt = weekly.temps.get(date);
-// Short-term temperatures are only trusted for tomorrow: today's pair
-// in that series does not carry a usable minimum (see parseShortTemps).
-const st = date > todayKey? shortTemps.get(date): null;
-const omDay = om.daily.get(date);
+const selectDailyForecast = (sources, date, todayKey) => {
+  const sw = sources.shortWeather.get(date);
+  const wk = sources.weekly.weather.get(date);
+  const wt = sources.weekly.temps.get(date);
+  // Short-term temperatures are only trusted for tomorrow: today's pair
+  // in that series does not carry a usable minimum (see parseShortTemps).
+  const st = date > todayKey? sources.shortTemps.get(date): null;
+  const omDay = sources.om.daily.get(date);
 
-let info;
-let detailText = '';
-let wind = '';
-if (sw && sw.code) {
-info = weatherCodeInfo(sw.code);
-detailText = sw.text;
-wind = sw.wind;
-} else if (wk && wk.code) {
-info = weatherCodeInfo(wk.code);
-} else if (omDay && omDay.code!== null) {
-info = omCodeInfo(omDay.code);
-} else {
-info = { icon: '🌡️', label: '天気'};
-}
-const label = detailText || info.label;
+  let info;
+  let detailText = '';
+  let wind = '';
+  if (sw && sw.code) {
+    info = weatherCodeInfo(sw.code);
+    detailText = sw.text;
+    wind = sw.wind;
+  } else if (wk && wk.code) {
+    info = weatherCodeInfo(wk.code);
+  } else if (omDay && omDay.code!== null) {
+    info = omCodeInfo(omDay.code);
+  } else {
+    info = { icon: '🌡️', label: '天気'};
+  }
+  const label = detailText || info.label;
 
-const blocks = shortPops.get(date) || [];
-let maxPop = null;
-if (blocks.length) {
-maxPop = Math.max(...blocks.map((b) => (b.pop === null? -1: b.pop)));
-if (maxPop < 0) maxPop = null;
-} else if (wk && wk.pop!== null) {
-maxPop = wk.pop;
-} else if (omDay && omDay.popMax!== null) {
-maxPop = omDay.popMax;
-}
+  const blocks = sources.shortPops.get(date) || [];
+  let maxPop = null;
+  if (blocks.length) {
+    maxPop = Math.max(...blocks.map((b) => (b.pop === null? -1: b.pop)));
+    if (maxPop < 0) maxPop = null;
+  } else if (wk && wk.pop!== null) {
+    maxPop = wk.pop;
+  } else if (omDay && omDay.popMax!== null) {
+    maxPop = omDay.popMax;
+  }
 
-let maxTemp = omDay? omDay.max: null;
-let minTemp = omDay? omDay.min: null;
-if (maxTemp === null && st) maxTemp = st.max;
-if (minTemp === null && st) minTemp = st.min;
-if (maxTemp === null && wt) maxTemp = wt.max;
-if (minTemp === null && wt) minTemp = wt.min;
+  let maxTemp = omDay? omDay.max: null;
+  let minTemp = omDay? omDay.min: null;
+  if (maxTemp === null && st) maxTemp = st.max;
+  if (minTemp === null && st) minTemp = st.min;
+  if (maxTemp === null && wt) maxTemp = wt.max;
+  if (minTemp === null && wt) minTemp = wt.min;
+  return { info, detailText, wind, label, blocks, maxPop, maxTemp, minTemp, wk, wt, st, omDay };
+};
 
-const titleParts = [`${info.icon} ${label}`];
-if (maxTemp!== null || minTemp!== null) {
-titleParts.push(`${maxTemp === null? '?': maxTemp}°/${minTemp === null? '?': minTemp}°`);
-}
-if (maxPop!== null) titleParts.push(`💧${maxPop}%`);
-const title = titleParts.join(' ');
+const summarizeForecastTitle = ({ info, label, maxTemp, minTemp, maxPop }) => {
+  const titleParts = [`${info.icon} ${label}`];
+  if (maxTemp!== null || minTemp!== null) {
+    titleParts.push(`${maxTemp === null? '?': maxTemp}°/${minTemp === null? '?': minTemp}°`);
+  }
+  if (maxPop!== null) titleParts.push(`💧${maxPop}%`);
+  return titleParts.join(' ');
+};
 
-const lines = [];
-lines.push('[気象庁：埼玉県南部]');
-if (detailText) lines.push(`天気：${detailText}`);
-else lines.push(`天気：${info.label}（週間予報）`);
-if (wind) lines.push(`風：${wind}`);
-if (blocks.length) {
-lines.push(
-`降水確率：${blocks.map((b) => `${b.label} ${b.pop === null? '—': b.pop + '%'}`).join(' / ')}`
-);
-} else if (wk) {
-if (wk.pop!== null) lines.push(`降水確率：${wk.pop}%`);
-if (wk.reliability) lines.push(`予報の信頼度：${wk.reliability}`);
-}
-if (wt && (wt.min!== null || wt.max!== null)) {
-const range = (lo, hi) =>
-lo!== null && hi!== null && (lo!== hi)? `（${lo}〜${hi}℃）`: '';
-lines.push(
-`気温（熊谷）：最低 ${wt.min === null? '—': wt.min + '℃'}${range(wt.minLower, wt.minUpper)} / 最高 ${wt.max === null? '—': wt.max + '℃'}${range(wt.maxLower, wt.maxUpper)}`
-);
-} else if (st && (st.min!== null || st.max!== null)) {
-lines.push(
-`気温（熊谷）：最低 ${st.min === null? '—': st.min + '℃'} / 最高 ${st.max === null? '—': st.max + '℃'}`
-);
-}
-const hours = (om.hourly.get(date) || []).filter((r) => r.hour % 3 === 0);
-if (hours.length) {
-lines.push('');
-lines.push('[時間ごと：Open-Meteo・川口]');
-hours.forEach((r) => {
-const temp = r.temp === null? '—': `${Math.round(r.temp)}℃`;
-const pop = r.pop === null? '—': `${Math.round(r.pop)}%`;
-const precip = r.precip === null? '—': `${r.precip.toFixed(1)}mm`;
-lines.push(`${r.hour}時 ${temp} 💧${pop} ${precip}`);
-});
-if (omDay && omDay.precipSum!== null) {
-lines.push(`日降水量の目安：${omDay.precipSum.toFixed(1)}mm`);
-}
-}
-lines.push('');
-lines.push(
-`出典：気象庁（熊谷地方気象台${reportDatetime? ` ${normalizeText(reportDatetime.replace('T', ' ').slice(0, 16))}発表`: ''}） / Open-Meteo（川口市）`
-);
-lines.push('weather-gas による自動更新');
+const summarizeForecastDescription = (
+  { info, detailText, wind, blocks, wk, wt, st, omDay },
+  hourly,
+  reportDatetime,
+) => {
+  const lines = [];
+  lines.push('[気象庁：埼玉県南部]');
+  if (detailText) lines.push(`天気：${detailText}`);
+  else lines.push(`天気：${info.label}（週間予報）`);
+  if (wind) lines.push(`風：${wind}`);
+  if (blocks.length) {
+    lines.push(
+      `降水確率：${blocks.map((b) => `${b.label} ${b.pop === null? '—': b.pop + '%'}`).join(' / ')}`
+    );
+  } else if (wk) {
+    if (wk.pop!== null) lines.push(`降水確率：${wk.pop}%`);
+    if (wk.reliability) lines.push(`予報の信頼度：${wk.reliability}`);
+  }
+  if (wt && (wt.min!== null || wt.max!== null)) {
+    const range = (lo, hi) =>
+    lo!== null && hi!== null && (lo!== hi)? `（${lo}〜${hi}℃）`: '';
+    lines.push(
+      `気温（熊谷）：最低 ${wt.min === null? '—': wt.min + '℃'}${range(wt.minLower, wt.minUpper)} / 最高 ${wt.max === null? '—': wt.max + '℃'}${range(wt.maxLower, wt.maxUpper)}`
+    );
+  } else if (st && (st.min!== null || st.max!== null)) {
+    lines.push(
+      `気温（熊谷）：最低 ${st.min === null? '—': st.min + '℃'} / 最高 ${st.max === null? '—': st.max + '℃'}`
+    );
+  }
+  const hours = hourly.filter((r) => r.hour % 3 === 0);
+  if (hours.length) {
+    lines.push('');
+    lines.push('[時間ごと：Open-Meteo・川口]');
+    hours.forEach((r) => {
+      const temp = r.temp === null? '—': `${Math.round(r.temp)}℃`;
+      const pop = r.pop === null? '—': `${Math.round(r.pop)}%`;
+      const precip = r.precip === null? '—': `${r.precip.toFixed(1)}mm`;
+      lines.push(`${r.hour}時 ${temp} 💧${pop} ${precip}`);
+    });
+    if (omDay && omDay.precipSum!== null) {
+      lines.push(`日降水量の目安：${omDay.precipSum.toFixed(1)}mm`);
+    }
+  }
+  lines.push('');
+  lines.push(
+    `出典：気象庁（熊谷地方気象台${reportDatetime? ` ${normalizeText(reportDatetime.replace('T', ' ').slice(0, 16))}発表`: ''}） / Open-Meteo（川口市）`
+  );
+  lines.push('weather-gas による自動更新');
+  return lines.join('\n');
+};
 
-summaries.push({ date, title, description: lines.join('\n')});
-}
-return summaries;
+export const buildDaySummaries = ({ jma, openMeteo, todayKey, days = DAYS_TO_SYNC }) => {
+  const sources = parseForecastSources(jma, openMeteo);
+  const summaries = [];
+  for (let i = 0; i < days; i++) {
+    const date = addDaysToKey(todayKey, i);
+    const forecast = selectDailyForecast(sources, date, todayKey);
+    summaries.push({
+      date,
+      title: summarizeForecastTitle(forecast),
+      description: summarizeForecastDescription(forecast, sources.om.hourly.get(date) || [], sources.reportDatetime),
+    });
+  }
+  return summaries;
 };
 
 // --- GAS runtime ---
