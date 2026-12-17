@@ -390,6 +390,76 @@ expect(res.content).not.toContain("timed");
 });
 });
 
+describe("doGet statusboard_summary", () => {
+beforeEach(() => {
+vi.useFakeTimers();
+vi.setSystemTime(new Date("2030-01-02T03:04:05+09:00"));
+setRssProperties({
+CALENDAR_ID: "test-calendar-id",
+STATUSBOARD_TOKEN: "test-statusboard-token",
+});
+});
+afterEach(() => {
+vi.useRealTimers();
+});
+
+it("fails closed with exactly {ok:false} when STATUSBOARD_TOKEN is unset", () => {
+setRssProperties({ CALENDAR_ID: "test-calendar-id"});
+const res = doGet({ parameter: { action: "statusboard_summary", token: "anything"}});
+expect(JSON.parse(res.content)).toEqual({ ok: false});
+});
+
+it("rejects a mismatched or missing token with exactly {ok:false}", () => {
+expect(JSON.parse(doGet({ parameter: { action: "statusboard_summary", token: "wrong"}}).content)).toEqual({ ok: false});
+expect(JSON.parse(doGet({ parameter: { action: "statusboard_summary"}}).content)).toEqual({ ok: false});
+});
+
+it("parses today's all-day forecast title into summary fields", () => {
+mockCalendar.getEvents.mockReturnValue([
+allDayEvent("2030-01-02", "🌥️ くもり 昼前 から 晴れ 20°/8° 💧10%", "説明"),
+]);
+const res = doGet({ parameter: { action: "statusboard_summary", token: "test-statusboard-token"}});
+expect(JSON.parse(res.content)).toEqual({
+ok: true,
+summary: "くもり 昼前 から 晴れ",
+icon: "🌥️",
+tempMax: 20,
+tempMin: 8,
+precipChance: 10,
+asOf: "2030-01-02T03:04:05+09:00",
+});
+});
+
+it("returns null fields when today's event is missing", () => {
+mockCalendar.getEvents.mockReturnValue([
+allDayEvent("2030-01-03", "☀️ 晴れ 21°/9° 💧0%", "明日の説明"),
+]);
+const res = doGet({ parameter: { action: "statusboard_summary", token: "test-statusboard-token"}});
+expect(JSON.parse(res.content)).toEqual({
+ok: true,
+summary: null,
+icon: null,
+tempMax: null,
+tempMin: null,
+precipChance: null,
+asOf: null,
+});
+});
+
+it("returns null for title parts that are absent", () => {
+mockCalendar.getEvents.mockReturnValue([
+allDayEvent("2030-01-02", "☁️ くもり ?°/2°", "説明"),
+]);
+const res = doGet({ parameter: { action: "statusboard_summary", token: "test-statusboard-token"}});
+const body = JSON.parse(res.content);
+expect(body.summary).toBe("くもり");
+expect(body.icon).toBe("☁️");
+expect(body.tempMax).toBeNull();
+expect(body.tempMin).toBe(2);
+expect(body.precipChance).toBeNull();
+});
+});
+
 describe("setup", () => {
 it("generates RSS_TOKEN only when unset", () => {
 const store = {};

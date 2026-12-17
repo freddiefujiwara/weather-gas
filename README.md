@@ -60,6 +60,24 @@ GET <web app URL>?action=rss&token=<RSS_TOKEN>
   in the `DEPLOYMENT_ID` / `STAGING_DEPLOYMENT_ID` GitHub secrets so
   CI keeps updating the same deployment (and the same `/exec` URL).
 
+## StatusBoard summary
+
+Today's forecast as small JSON for the owner's StatusBoard widget
+aggregator (statusboard-gas), parsed from today's all-day event title
+in this project's own calendar:
+
+```
+GET <web app URL>?action=statusboard_summary&token=<STATUSBOARD_TOKEN>
+```
+
+Returns `{ok, summary, icon, tempMax, tempMin, precipChance, asOf}`
+(Asia/Tokyo ISO 8601 `asOf`); parts the title does not carry, and a
+missing today event, read as `null`. Guarded by the dedicated
+`STATUSBOARD_TOKEN` script property and fails closed: while unset or
+on mismatch the answer is exactly `{ok:false}`. Set the property in
+the Apps Script editor (same value the aggregator presents); the
+value never goes in this repository.
+
 ## Operations
 
 - The sync deletes the target calendar's events for the next 7 days and
