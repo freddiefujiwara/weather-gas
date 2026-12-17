@@ -36,6 +36,13 @@
 // deployment (see appsscript.json "webapp").
 // Run setup() once from the editor: it generates RSS_TOKEN (only when
 // unset) and logs so it can be copied from Project Settings.
+//
+// StatusBoard summary (for the owner's widget aggregator):
+//   GET ?action=statusboard_summary&token=<STATUSBOARD_TOKEN>
+//     -> {ok, summary, icon, tempMax, tempMin, precipChance, asOf}
+// Today's all-day forecast event title is parsed back into fields.
+// Guarded by its own STATUSBOARD_TOKEN script property, fail closed:
+// while unset or on mismatch the answer is exactly {ok:false}.
 
 const JMA_FORECAST_URL =
 'https://www.jma.go.jp/bosai/forecast/data/forecast/110000.json';
@@ -559,8 +566,87 @@ const params = (e && e.parameter) || {};
 if (params.action === 'rss') {
 return serveRss_(params);
 }
+if (params.action === 'statusboard_summary') {
+return serveStatusboardSummary_(params);
+}
 return createJsonResponse_({ ok: false, error: 'Unknown action.' });
 }
+
+// --- StatusBoard summary ---
+
+// Parses a forecast event title written by summarizeForecastTitle,
+// e.g. "🌥️ くもり 昼前 から 晴れ 20°/8° 💧10%". Any part the title
+// does not carry reads as null. Returns null fields (and no asOf)
+// when there is no usable title, so the aggregator degrades the
+// whole weather section to null instead of showing a bare timestamp.
+export const parseStatusboardWeatherTitle = (title, asOf) => {
+const empty = {
+summary: null,
+icon: null,
+tempMax: null,
+tempMin: null,
+precipChance: null,
+asOf: null,
+};
+if (typeof title!== 'string' || title.trim() === '') return empty;
+let rest = title.trim();
+let precipChance = null;
+const popMatch = rest.match(/💧\s*(-?\d+(?:\.\d+)?)%\s*$/);
+if (popMatch) {
+precipChance = toNum(popMatch[1]);
+rest = rest.slice(0, popMatch.index).trim();
+}
+let tempMax = null;
+let tempMin = null;
+const tempMatch = rest.match(/(-?\d+(?:\.\d+)?|\?)\s*°\s*\/\s*(-?\d+(?:\.\d+)?|\?)\s*°\s*$/);
+if (tempMatch) {
+tempMax = tempMatch[1] === '?'? null: toNum(tempMatch[1]);
+tempMin = tempMatch[2] === '?'? null: toNum(tempMatch[2]);
+rest = rest.slice(0, tempMatch.index).trim();
+}
+const parts = rest.split(/\s+/).filter(Boolean);
+const icon = parts.length? parts[0]: null;
+const summary = parts.length > 1? parts.slice(1).join(' '): null;
+if (!icon && !summary && tempMax === null && tempMin === null && precipChance === null) {
+return empty;
+}
+return { summary, icon, tempMax, tempMin, precipChance, asOf: asOf || null};
+};
+
+const jstIsoString_ = (ms) => {
+const d = new Date(ms + JST_OFFSET_MS);
+return (
+`${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}` +
+`T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}+09:00`
+);
+};
+
+// Serves action=statusboard_summary. Token check first, fail closed,
+// and the refusal is exactly {ok:false} — no error detail, so the
+// response does not reveal whether the token or the config is wrong.
+const serveStatusboardSummary_ = (params) => {
+const expected = PropertiesService.getScriptProperties().getProperty('STATUSBOARD_TOKEN');
+if (!expected || typeof params.token!== 'string' || params.token!== expected) {
+return createJsonResponse_({ ok: false});
+}
+const empty = { ok: true, ...parseStatusboardWeatherTitle(null, null)};
+const calendarId = PropertiesService.getScriptProperties().getProperty('CALENDAR_ID');
+if (!calendarId) return createJsonResponse_(empty);
+const calendar = CalendarApp.getCalendarById(calendarId);
+if (!calendar) return createJsonResponse_(empty);
+const todayKey = todayKeyJst();
+const start = dateFromKey(todayKey);
+const end = dateFromKey(addDaysToKey(todayKey, 1));
+const items = calendar
+.getEvents(start, end)
+.map((ev) => normalizeFeedEvent_(ev))
+.filter((item) => item!== null && item.date === todayKey);
+if (!items.length) return createJsonResponse_(empty);
+return createJsonResponse_({
+ok: true,
+...parseStatusboardWeatherTitle(items[0].title, jstIsoString_(Date.now())),
+});
+};
 
 // Serves action=rss. The token check comes first and fails closed:
 // an unset RSS_TOKEN refuses every request, and a mismatch answers
