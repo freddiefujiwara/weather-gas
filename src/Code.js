@@ -13,8 +13,11 @@
 // reliability and temperature ranges (point: 熊谷) for the days after.
 // - Open-Meteo (free, no key) pinpoint forecast for Kawaguchi City:
 // daily max/min temperature and hourly temperature / precipitation
-// probability / precipitation. Optional enrichment: when Open-Meteo
-// cannot be reached, the calendar is still updated from JMA alone.
+// probability / precipitation. Optional enrichment: the fetch is
+// retried a few times, and when Open-Meteo still cannot be reached
+// the calendar is updated from JMA alone, with today's maximum
+// temperature taken from the JMA short-term report as a fallback
+// (today's minimum has no JMA source; see parseShortTemps).
 //
 // Setup (once, in the Apps Script editor):
 // - Set the script property CALENDAR_ID to the target calendar's ID.
@@ -265,8 +268,11 @@ return map;
 // (that day's maximum) for today and tomorrow. Callers use only
 // tomorrow's pair: in the live response checked on 2026-11-27, today's
 // two entries both carried the maximum (17 and 17 against an observed
-// morning low near 7), so today's pair cannot be trusted, while
-// tomorrow's pair (8 / 17) matched the weekly report exactly.
+// morning low near 7), so today's minimum cannot be trusted, while
+// tomorrow's pair (8 / 17) matched the weekly report exactly. Today's
+// maximum (the 09:00 entry) is still usable, and is the only
+// temperature source for today when Open-Meteo is unavailable, so
+// callers may use it as a fallback while discarding today's minimum.
 // Returns Map<dateKey, {min, max}> covering every date in the series.
 const parseShortTemps = (report) => {
 const map = new Map();
@@ -388,9 +394,12 @@ const selectDailyForecast = (sources, date, todayKey) => {
   const sw = sources.shortWeather.get(date);
   const wk = sources.weekly.weather.get(date);
   const wt = sources.weekly.temps.get(date);
-  // Short-term temperatures are only trusted for tomorrow: today's pair
-  // in that series does not carry a usable minimum (see parseShortTemps).
-  const st = date > todayKey? sources.shortTemps.get(date): null;
+  // Short-term temperatures are fully trusted only for tomorrow:
+  // today's pair in that series does not carry a usable minimum, so
+  // for today keep only the maximum as a fallback for when Open-Meteo
+  // has no temperature (see parseShortTemps).
+  const stAll = sources.shortTemps.get(date);
+  const st = date > todayKey? stAll: stAll? { min: null, max: stAll.max }: null;
   const omDay = sources.om.daily.get(date);
 
   let info;
@@ -505,27 +514,27 @@ export const buildDaySummaries = ({ jma, openMeteo, todayKey, days = DAYS_TO_SYN
 };
 
 
-// When a sync cannot obtain temperatures for a day (Open-Meteo fetch
-// failure: today's JMA pair is untrusted and the weekly report starts
-// tomorrow, so today has no other source), keep the previous event's
-// temperature pair instead of overwriting it with a temp-less title.
+// Keep the previous event's temperature for each missing value.
+// Today's JMA fallback can supply a maximum but not a minimum; keep that
+// fresh maximum and fill the missing minimum from the previous event.
 // previousByDate: Map<dateKey, {title, description}>.
 export const preservePreviousTemps = (summaries, previousByDate) => {
-const tempRe = /(-?\d+(?:\.\d+)?|\?)°\/(-?\d+(?:\.\d+)?|\?)°/;
-return summaries.map((summary) => {
-const cur = summary.title.match(tempRe);
-const hasTemp = cur && (cur[1]!== '?' || cur[2]!== '?');
-if (hasTemp) return summary;
-const prev = previousByDate && previousByDate.get(summary.date);
-const prevTemp = prev && prev.title.match(tempRe);
-if (!prevTemp || (prevTemp[1] === '?' && prevTemp[2] === '?')) return summary;
-const pair = `${prevTemp[1]}°/${prevTemp[2]}°`;
-let title;
-if (cur) title = summary.title.replace(tempRe, pair);
-else if (/ 💧/.test(summary.title)) title = summary.title.replace(/ 💧/, ` ${pair} 💧`);
-else title = `${summary.title} ${pair}`;
-return { ...summary, title };
-});
+  const tempRe = /(-?\d+(?:\.\d+)?|\?)°\/(-?\d+(?:\.\d+)?|\?)°/;
+  return summaries.map((summary) => {
+    const cur = summary.title.match(tempRe);
+    if (cur && cur[1]!== '?' && cur[2]!== '?') return summary;
+    const prev = previousByDate && previousByDate.get(summary.date);
+    const prevTemp = prev && prev.title.match(tempRe);
+    if (!prevTemp || (prevTemp[1] === '?' && prevTemp[2] === '?')) return summary;
+    const max = cur && cur[1]!== '?'? cur[1]: prevTemp[1];
+    const min = cur && cur[2]!== '?'? cur[2]: prevTemp[2];
+    const pair = `${max}°/${min}°`;
+    let title;
+    if (cur) title = summary.title.replace(tempRe, pair);
+    else if (/ \u{1F4A7}/u.test(summary.title)) title = summary.title.replace(/ \u{1F4A7}/u, ` ${pair} \u{1F4A7}`);
+    else title = `${summary.title} ${pair}`;
+    return { ...summary, title };
+  });
 };
 
 // --- GAS runtime ---
@@ -538,6 +547,39 @@ throw new Error(`Fetch failed (${res.getResponseCode()}): ${url}`);
 return JSON.parse(res.getContentText());
 };
 
+// A single transient failure used to drop Open-Meteo for a whole
+// 6-hour sync cycle (2026-12-18: today's temperatures vanished from
+// StatusBoard), so retry with a short backoff before giving up.
+// `validate` may throw to treat a 200 response with an unusable
+// payload (e.g. an Open-Meteo error body) as a failed attempt too.
+const FETCH_ATTEMPTS_ = 3;
+const fetchJsonWithRetry_ = (url, validate) => {
+let lastError = null;
+for (let attempt = 1; attempt <= FETCH_ATTEMPTS_; attempt++) {
+try {
+const json = fetchJson_(url);
+if (validate) validate(json);
+return json;
+} catch (e) {
+lastError = e;
+if (attempt < FETCH_ATTEMPTS_) {
+Logger.log(`Fetch attempt ${attempt}/${FETCH_ATTEMPTS_} failed, retrying: ${e.message}`);
+if (typeof Utilities!== 'undefined' && typeof Utilities.sleep === 'function') {
+Utilities.sleep(1000 * attempt);
+}
+}
+}
+}
+throw lastError;
+};
+
+const fetchOpenMeteo_ = () =>
+fetchJsonWithRetry_(OPEN_METEO_URL, (json) => {
+if (!json || !json.daily || !Array.isArray(json.daily.time) || json.daily.time.length === 0) {
+throw new Error('Open-Meteo response has no daily forecast.');
+}
+});
+
 export const getCalendarId = () => {
 const id = PropertiesService.getScriptProperties().getProperty('CALENDAR_ID');
 if (!id) {
@@ -549,14 +591,12 @@ return id;
 export const syncWeatherCalendar = () => {
 const jma = fetchJson_(JMA_FORECAST_URL);
 let openMeteo = null;
-for (let attempt = 0; attempt < 2 && openMeteo === null; attempt++) {
 try {
-openMeteo = fetchJson_(OPEN_METEO_URL);
+  openMeteo = fetchOpenMeteo_();
 } catch (e) {
-Logger.log(`Open-Meteo fetch failed (attempt ${attempt + 1}), ${attempt === 0? 'retrying' : 'continuing with JMA only'}: ${e.message}`);
+  Logger.log(`Open-Meteo fetch failed after ${FETCH_ATTEMPTS_} attempts, continuing with JMA only: ${e.message}`);
 }
-}
-const todayKey = todayKeyJst();
+  const todayKey = todayKeyJst();
 const summaries = buildDaySummaries({ jma, openMeteo, todayKey});
 
 const calendar = CalendarApp.getCalendarById(getCalendarId());
