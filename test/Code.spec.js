@@ -446,6 +446,27 @@ asOf: null,
 });
 });
 
+it("falls back to description temps when the title has none", () => {
+mockCalendar.getEvents.mockReturnValue([
+allDayEvent("2030-01-02", "☀️ 晴れ 💧0%", "気温（熊谷）：最低 2℃ / 最高 11℃"),
+]);
+const res = doGet({ parameter: { action: "statusboard_summary", token: "test-statusboard-token"}});
+const body = JSON.parse(res.content);
+expect(body.tempMax).toBe(11);
+expect(body.tempMin).toBe(2);
+expect(body.precipChance).toBe(0);
+});
+
+it("falls back to hourly description temps", () => {
+mockCalendar.getEvents.mockReturnValue([
+allDayEvent("2030-01-02", "☀️ 晴れ 💧10%", "[時間ごと：Open-Meteo・川口]\n0時 3℃ 💧0% 0.0mm\n12時 12℃ 💧10% 0.0mm\n21時 5℃ 💧10% 0.0mm"),
+]);
+const res = doGet({ parameter: { action: "statusboard_summary", token: "test-statusboard-token"}});
+const body = JSON.parse(res.content);
+expect(body.tempMax).toBe(12);
+expect(body.tempMin).toBe(3);
+});
+
 it("returns null for title parts that are absent", () => {
 mockCalendar.getEvents.mockReturnValue([
 allDayEvent("2030-01-02", "☁️ くもり ?°/2°", "説明"),

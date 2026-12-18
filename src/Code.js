@@ -613,6 +613,34 @@ return empty;
 return { summary, icon, tempMax, tempMin, precipChance, asOf: asOf || null};
 };
 
+// Fallback temperatures from the event description. The title
+// only carries temps when Open-Meteo daily values were present at
+// sync time; for today the JMA short-term pair is untrusted and
+// the weekly pair usually starts tomorrow, so the title can read
+// "🌤 晴れ 💧0%" with no temps at all (seen 2026-12-18). The
+// description still carries either the JMA 熊谷 line
+// ("気温（熊谷）：最低 2℃ / 最高 11℃") or the Open-Meteo hourly
+// lines ("9時 8℃ 💧0% 0.0mm"); take temps from whichever exists.
+export const parseStatusboardWeatherDescription = (description) => {
+const none = { tempMax: null, tempMin: null };
+if (typeof description!== 'string' || description.trim() === '') return none;
+const jma = description.match(/気温（熊谷）：最低\s*(-?\d+(?:\.\d+)?|—)℃?\s*(?:（[^）]*）)?\s*\/\s*最高\s*(-?\d+(?:\.\d+)?|—)℃?/);
+if (jma) {
+return {
+tempMin: jma[1] === '—'? null: toNum(jma[1]),
+tempMax: jma[2] === '—'? null: toNum(jma[2]),
+};
+}
+const hourly = [];
+description.split('\n').forEach((line) => {
+const m = line.trim().match(/^\d{1,2}時\s+(-?\d+(?:\.\d+)?)℃/);
+if (m) hourly.push(toNum(m[1]));
+});
+const temps = hourly.filter((t) => t!== null);
+if (!temps.length) return none;
+return { tempMax: Math.max(...temps), tempMin: Math.min(...temps) };
+};
+
 const jstIsoString_ = (ms) => {
 const d = new Date(ms + JST_OFFSET_MS);
 return (
@@ -642,10 +670,13 @@ const items = calendar
 .map((ev) => normalizeFeedEvent_(ev))
 .filter((item) => item!== null && item.date === todayKey);
 if (!items.length) return createJsonResponse_(empty);
-return createJsonResponse_({
-ok: true,
-...parseStatusboardWeatherTitle(items[0].title, jstIsoString_(Date.now())),
-});
+const parsed = parseStatusboardWeatherTitle(items[0].title, jstIsoString_(Date.now()));
+if (parsed.tempMax === null || parsed.tempMin === null) {
+const fallback = parseStatusboardWeatherDescription(items[0].description);
+if (parsed.tempMax === null) parsed.tempMax = fallback.tempMax;
+if (parsed.tempMin === null) parsed.tempMin = fallback.tempMin;
+}
+return createJsonResponse_({ ok: true, ...parsed });
 };
 
 // Serves action=rss. The token check comes first and fails closed:
