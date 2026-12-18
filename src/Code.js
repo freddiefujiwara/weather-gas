@@ -513,6 +513,30 @@ export const buildDaySummaries = ({ jma, openMeteo, todayKey, days = DAYS_TO_SYN
   return summaries;
 };
 
+
+// Keep the previous event's temperature for each missing value.
+// Today's JMA fallback can supply a maximum but not a minimum; keep that
+// fresh maximum and fill the missing minimum from the previous event.
+// previousByDate: Map<dateKey, {title, description}>.
+export const preservePreviousTemps = (summaries, previousByDate) => {
+  const tempRe = /(-?\d+(?:\.\d+)?|\?)°\/(-?\d+(?:\.\d+)?|\?)°/;
+  return summaries.map((summary) => {
+    const cur = summary.title.match(tempRe);
+    if (cur && cur[1]!== '?' && cur[2]!== '?') return summary;
+    const prev = previousByDate && previousByDate.get(summary.date);
+    const prevTemp = prev && prev.title.match(tempRe);
+    if (!prevTemp || (prevTemp[1] === '?' && prevTemp[2] === '?')) return summary;
+    const max = cur && cur[1]!== '?'? cur[1]: prevTemp[1];
+    const min = cur && cur[2]!== '?'? cur[2]: prevTemp[2];
+    const pair = `${max}°/${min}°`;
+    let title;
+    if (cur) title = summary.title.replace(tempRe, pair);
+    else if (/ \u{1F4A7}/u.test(summary.title)) title = summary.title.replace(/ \u{1F4A7}/u, ` ${pair} \u{1F4A7}`);
+    else title = `${summary.title} ${pair}`;
+    return { ...summary, title };
+  });
+};
+
 // --- GAS runtime ---
 
 const fetchJson_ = (url) => {
@@ -568,11 +592,11 @@ export const syncWeatherCalendar = () => {
 const jma = fetchJson_(JMA_FORECAST_URL);
 let openMeteo = null;
 try {
-openMeteo = fetchOpenMeteo_();
+  openMeteo = fetchOpenMeteo_();
 } catch (e) {
-Logger.log(`Open-Meteo fetch failed after ${FETCH_ATTEMPTS_} attempts, continuing with JMA only: ${e.message}`);
+  Logger.log(`Open-Meteo fetch failed after ${FETCH_ATTEMPTS_} attempts, continuing with JMA only: ${e.message}`);
 }
-const todayKey = todayKeyJst();
+  const todayKey = todayKeyJst();
 const summaries = buildDaySummaries({ jma, openMeteo, todayKey});
 
 const calendar = CalendarApp.getCalendarById(getCalendarId());
@@ -580,8 +604,13 @@ if (!calendar) throw new Error('Target calendar not found.');
 
 const start = dateFromKey(todayKey);
 const end = dateFromKey(addDaysToKey(todayKey, DAYS_TO_SYNC));
-calendar.getEvents(start, end).forEach((event) => event.deleteEvent());
-summaries.forEach(({ date, title, description}) => {
+const previousByDate = new Map();
+calendar.getEvents(start, end).forEach((event) => {
+const item = normalizeFeedEvent_(event);
+if (item) previousByDate.set(item.date, item);
+event.deleteEvent();
+});
+preservePreviousTemps(summaries, previousByDate).forEach(({ date, title, description}) => {
 const event = calendar.createAllDayEvent(title, dateFromKey(date), { description});
 // A forecast is information, not a commitment: show the day as free
 // so the event never blocks scheduling.
