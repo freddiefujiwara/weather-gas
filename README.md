@@ -21,8 +21,10 @@ next 7 days — so the forecast sits right next to the day's schedule.
 - JMA official forecast JSON (Saitama, 110000):
   `https://www.jma.go.jp/bosai/forecast/data/forecast/110000.json`
 - Open-Meteo forecast API (free, no key), Kawaguchi City coordinates.
-  Open-Meteo is an optional enrichment — if it is unreachable, the sync
-  proceeds with JMA data only.
+  Open-Meteo is an optional enrichment — its fetch is retried up to
+  three times, and if it is still unreachable the sync proceeds with
+  JMA data only, using the JMA short-term maximum as today's
+  temperature fallback (today's minimum then shows as unknown).
 
 ## Setup
 

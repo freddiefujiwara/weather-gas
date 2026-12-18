@@ -149,8 +149,11 @@ it("works without Open-Meteo at all (JMA only)", () => {
 const jmaOnly = buildDaySummaries({ jma: jmaFixture, openMeteo: null, todayKey: "2026-11-13"});
 expect(jmaOnly).toHaveLength(7);
 expect(jmaOnly[0].description).not.toContain("時間ごと");
-// Today has no weekly temps in the fixture, so no temperature segment.
-expect(jmaOnly[0].title).toBe("🌥️ くもり 昼前 から 晴れ 💧10%");
+// Today has no weekly temps in the fixture, so the maximum falls
+// back to the JMA short-term report (fixture: 20) and the minimum
+// stays unknown: today's short-term minimum is not trustworthy.
+expect(jmaOnly[0].title).toBe("🌥️ くもり 昼前 から 晴れ 20°/?° 💧10%");
+expect(jmaOnly[0].description).toContain("気温（熊谷）：最低 — / 最高 20℃");
 expect(jmaOnly[2].title).toContain("20°/7°");
 });
 
@@ -172,8 +175,9 @@ const shifted = buildDaySummaries({ jma: jmaShifted, openMeteo: null, todayKey: 
 expect(shifted[1].date).toBe("2026-11-14");
 expect(shifted[1].title).toBe("⛅ 晴れ のち くもり 21°/8° 💧10%");
 expect(shifted[1].description).toContain("気温（熊谷）：最低 8℃ / 最高 21℃");
-// Today's short-term pair is never used (see parseShortTemps).
-expect(shifted[0].title).toBe("🌥️ くもり 昼前 から 晴れ 💧10%");
+// For today only the short-term maximum is used, never its
+// minimum (see parseShortTemps).
+expect(shifted[0].title).toBe("🌥️ くもり 昼前 から 晴れ 20°/?° 💧10%");
 });
 });
 
@@ -217,7 +221,7 @@ return this;
 },
 })),
 };
-global.Utilities = { getUuid: vi.fn(() => "uuid-part")};
+global.Utilities = { getUuid: vi.fn(() => "uuid-part"), sleep: vi.fn()};
 });
 
 describe("getCalendarId", () => {
@@ -261,16 +265,69 @@ expect(date).toBeInstanceOf(Date);
 expect(options.description).toContain("weather-gas");
 });
 
-it("continues with JMA only when Open-Meteo fails", () => {
+it("retries Open-Meteo and uses it when a later attempt succeeds", () => {
+let openMeteoCalls = 0;
 global.UrlFetchApp.fetch = vi.fn((url) => {
-if (url.includes("open-meteo")) throw new Error("network error");
+if (url.includes("open-meteo")) {
+openMeteoCalls++;
+if (openMeteoCalls < 3) throw new Error("network error");
+return {
+getResponseCode: () => 200,
+getContentText: () => JSON.stringify(openMeteoFixture),
+};
+}
 return {
 getResponseCode: () => 200,
 getContentText: () => JSON.stringify(jmaFixture),
 };
 });
 expect(syncWeatherCalendar()).toBe(7);
+expect(openMeteoCalls).toBe(3);
+const [title,, options] = mockCalendar.createAllDayEvent.mock.calls[0];
+expect(title).toContain("20°/8°");
+expect(options.description).toContain("[時間ごと：Open-Meteo・川口]");
+});
+
+it("continues with JMA only when Open-Meteo fails", () => {
+let openMeteoCalls = 0;
+global.UrlFetchApp.fetch = vi.fn((url) => {
+if (url.includes("open-meteo")) {
+openMeteoCalls++;
+throw new Error("network error");
+}
+return {
+getResponseCode: () => 200,
+getContentText: () => JSON.stringify(jmaFixture),
+};
+});
+expect(syncWeatherCalendar()).toBe(7);
+expect(openMeteoCalls).toBe(3);
 expect(mockCalendar.createAllDayEvent).toHaveBeenCalledTimes(7);
+// Today's maximum still shows via the JMA short-term fallback.
+const [title] = mockCalendar.createAllDayEvent.mock.calls[0];
+expect(title).toContain("20°/?°");
+});
+
+it("retries an Open-Meteo 200 response with no daily forecast", () => {
+let openMeteoCalls = 0;
+global.UrlFetchApp.fetch = vi.fn((url) => {
+if (url.includes("open-meteo")) {
+openMeteoCalls++;
+return {
+getResponseCode: () => 200,
+getContentText: () =>
+JSON.stringify(openMeteoCalls < 2? { error: true, reason: "dummy"}: openMeteoFixture),
+};
+}
+return {
+getResponseCode: () => 200,
+getContentText: () => JSON.stringify(jmaFixture),
+};
+});
+expect(syncWeatherCalendar()).toBe(7);
+expect(openMeteoCalls).toBe(2);
+const [title] = mockCalendar.createAllDayEvent.mock.calls[0];
+expect(title).toContain("20°/8°");
 });
 });
 
