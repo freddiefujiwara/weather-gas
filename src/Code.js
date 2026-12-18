@@ -504,6 +504,30 @@ export const buildDaySummaries = ({ jma, openMeteo, todayKey, days = DAYS_TO_SYN
   return summaries;
 };
 
+
+// When a sync cannot obtain temperatures for a day (Open-Meteo fetch
+// failure: today's JMA pair is untrusted and the weekly report starts
+// tomorrow, so today has no other source), keep the previous event's
+// temperature pair instead of overwriting it with a temp-less title.
+// previousByDate: Map<dateKey, {title, description}>.
+export const preservePreviousTemps = (summaries, previousByDate) => {
+const tempRe = /(-?\d+(?:\.\d+)?|\?)°\/(-?\d+(?:\.\d+)?|\?)°/;
+return summaries.map((summary) => {
+const cur = summary.title.match(tempRe);
+const hasTemp = cur && (cur[1]!== '?' || cur[2]!== '?');
+if (hasTemp) return summary;
+const prev = previousByDate && previousByDate.get(summary.date);
+const prevTemp = prev && prev.title.match(tempRe);
+if (!prevTemp || (prevTemp[1] === '?' && prevTemp[2] === '?')) return summary;
+const pair = `${prevTemp[1]}°/${prevTemp[2]}°`;
+let title;
+if (cur) title = summary.title.replace(tempRe, pair);
+else if (/ 💧/.test(summary.title)) title = summary.title.replace(/ 💧/, ` ${pair} 💧`);
+else title = `${summary.title} ${pair}`;
+return { ...summary, title };
+});
+};
+
 // --- GAS runtime ---
 
 const fetchJson_ = (url) => {
@@ -525,10 +549,12 @@ return id;
 export const syncWeatherCalendar = () => {
 const jma = fetchJson_(JMA_FORECAST_URL);
 let openMeteo = null;
+for (let attempt = 0; attempt < 2 && openMeteo === null; attempt++) {
 try {
 openMeteo = fetchJson_(OPEN_METEO_URL);
 } catch (e) {
-Logger.log(`Open-Meteo fetch failed, continuing with JMA only: ${e.message}`);
+Logger.log(`Open-Meteo fetch failed (attempt ${attempt + 1}), ${attempt === 0? 'retrying' : 'continuing with JMA only'}: ${e.message}`);
+}
 }
 const todayKey = todayKeyJst();
 const summaries = buildDaySummaries({ jma, openMeteo, todayKey});
@@ -538,8 +564,13 @@ if (!calendar) throw new Error('Target calendar not found.');
 
 const start = dateFromKey(todayKey);
 const end = dateFromKey(addDaysToKey(todayKey, DAYS_TO_SYNC));
-calendar.getEvents(start, end).forEach((event) => event.deleteEvent());
-summaries.forEach(({ date, title, description}) => {
+const previousByDate = new Map();
+calendar.getEvents(start, end).forEach((event) => {
+const item = normalizeFeedEvent_(event);
+if (item) previousByDate.set(item.date, item);
+event.deleteEvent();
+});
+preservePreviousTemps(summaries, previousByDate).forEach(({ date, title, description}) => {
 const event = calendar.createAllDayEvent(title, dateFromKey(date), { description});
 // A forecast is information, not a commitment: show the day as free
 // so the event never blocks scheduling.

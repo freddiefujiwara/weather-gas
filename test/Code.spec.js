@@ -4,6 +4,7 @@ buildDaySummaries,
 buildRss_,
 doGet,
 getCalendarId,
+preservePreviousTemps,
 setup,
 syncWeatherCalendar,
 weatherCodeInfo,
@@ -400,5 +401,24 @@ expect(store.RSS_TOKEN).toBe("uuid-partuuid-part");
 setup();
 expect(store.RSS_TOKEN).toBe("uuid-partuuid-part");
 expect(global.Utilities.getUuid).toHaveBeenCalledTimes(2);
+});
+});
+
+describe("preservePreviousTemps", () => {
+it("keeps the previous pair when the new title has no temps", () => {
+const prev = new Map([["2030-01-02", { title: "🌤 晴れ 11°/2° 💧0%", description: "" }]]);
+const out = preservePreviousTemps([{ date: "2030-01-02", title: "🌤 晴れ 💧0%", description: "" }], prev);
+expect(out[0].title).toBe("🌤 晴れ 11°/2° 💧0%");
+});
+it("replaces a ?/? pair and leaves real temps untouched", () => {
+const prev = new Map([["2030-01-02", { title: "🌤 晴れ 11°/2°", description: "" }]]);
+expect(preservePreviousTemps([{ date: "2030-01-02", title: "🌤 晴れ ?°/?°", description: "" }], prev)[0].title)
+.toBe("🌤 晴れ 11°/2°");
+expect(preservePreviousTemps([{ date: "2030-01-02", title: "🌤 晴れ 9°/1°", description: "" }], prev)[0].title)
+.toBe("🌤 晴れ 9°/1°");
+});
+it("does nothing without a previous pair", () => {
+const out = preservePreviousTemps([{ date: "2030-01-02", title: "🌤 晴れ 💧0%", description: "" }], new Map());
+expect(out[0].title).toBe("🌤 晴れ 💧0%");
 });
 });
