@@ -33,7 +33,10 @@
 //     -> RSS 2.0 with this calendar's all-day forecast events, from
 //        today (Asia/Tokyo) through the next 7 days, in date order.
 // The feed carries the same titles and descriptions the sync wrote to
-// the calendar, so it is guarded by its own RSS_TOKEN script property
+// the calendar (rebuilt live for that response only when today's
+// temperatures are missing, so a failed sync cannot blank them for
+// the whole 6-hour cycle), so it is guarded by its own RSS_TOKEN
+// script property
 // and refuses every request while the property is unset or the token
 // mismatches (fail closed). Serving the feed needs a Web app
 // deployment (see appsscript.json "webapp").
@@ -660,7 +663,38 @@ const items = calendar
 .map((ev) => normalizeFeedEvent_(ev))
 .filter((item) => item!== null)
 .sort((a, b) => (a.date < b.date? -1: a.date > b.date? 1: 0));
-return createXmlResponse_(buildRss_(items));
+return createXmlResponse_(buildRss_(refreshItemsIfTodayTempsMissing_(items, todayKey)));
+};
+
+// The feed normally serves the calendar as the 6-hour sync left it.
+// When that sync ran while Open-Meteo was unreachable, today's event
+// carries no temperatures and no hourly table, and serving it as-is
+// kept StatusBoard's temperatures null for the rest of the cycle
+// even after the sources recovered (2026-12-18). So when today's
+// title lacks a numeric max/min pair, rebuild the week live for this
+// response only; the calendar itself is left to the next sync. Any
+// failure falls back to the calendar items unchanged.
+const refreshItemsIfTodayTempsMissing_ = (items, todayKey) => {
+const today = items.find((item) => item.date === todayKey);
+const pair = today && today.title.match(/(-?\d+(?:\.\d+)?|\?)°\/(-?\d+(?:\.\d+)?|\?)°/);
+if (pair && pair[1]!== '?' && pair[2]!== '?') return items;
+try {
+const jma = fetchJsonWithRetry_(JMA_FORECAST_URL);
+let openMeteo = null;
+try {
+openMeteo = fetchOpenMeteo_();
+} catch (e) {
+Logger.log(`Open-Meteo fetch failed after ${FETCH_ATTEMPTS_} attempts, refreshing RSS with JMA only: ${e.message}`);
+}
+const previousByDate = new Map(items.map((item) => [item.date, item]));
+return preservePreviousTemps(
+buildDaySummaries({ jma, openMeteo, todayKey }),
+previousByDate
+);
+} catch (e) {
+Logger.log(`RSS live refresh failed, serving calendar items: ${e.message}`);
+return items;
+}
 };
 
 // Keeps only all-day events (the forecast events are all-day; a timed

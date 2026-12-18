@@ -445,6 +445,37 @@ res.content.indexOf("weather-2026-11-25")
 );
 expect(res.content).toContain("今日の説明");
 expect(res.content).not.toContain("timed");
+// Today's temps are present, so no live refresh fetch happens.
+expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+});
+
+it("rebuilds live when today's calendar event has no temperatures", () => {
+// Pin to the fixture week so the live rebuild has data for today.
+vi.setSystemTime(new Date("2026-11-13T14:00:00+09:00"));
+mockCalendar.getEvents.mockReturnValue([
+// Left by a sync that ran while Open-Meteo was unreachable:
+// no temp pair in the title, no hourly table in the description.
+allDayEvent("2026-11-13", "🌥️ くもり 💧10%", "[気象庁：埼玉県南部]\n天気：くもり"),
+]);
+const res = doGet({ parameter: { action: "rss", token: "test-rss-token"}});
+expect(res.mimeType).toBe("text/xml");
+expect(res.content).toContain("20°/8°");
+expect(res.content).toContain("[時間ごと：Open-Meteo・川口]");
+expect(global.UrlFetchApp.fetch).toHaveBeenCalled();
+});
+
+it("serves the calendar items when the live rebuild fails", () => {
+vi.setSystemTime(new Date("2026-11-13T14:00:00+09:00"));
+mockCalendar.getEvents.mockReturnValue([
+allDayEvent("2026-11-13", "🌥️ くもり 💧10%", "古い説明"),
+]);
+global.UrlFetchApp.fetch = vi.fn(() => {
+throw new Error("network error");
+});
+const res = doGet({ parameter: { action: "rss", token: "test-rss-token"}});
+expect(res.mimeType).toBe("text/xml");
+expect(res.content).toContain("古い説明");
+expect(res.content).toContain("weather-2026-11-13");
 });
 });
 

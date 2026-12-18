@@ -43,7 +43,12 @@ own reader), following the calendar-gas pattern. The feed reads only
 this project's own calendar (`CALENDAR_ID`) and returns one item per
 day — today (Asia/Tokyo) through the next 7 days, in date order — with
 the calendar event's title, its description, a `weather-YYYY-MM-DD`
-guid and the day's date as `pubDate`.
+guid and the day's date as `pubDate`. One exception: when today's
+calendar event carries no numeric max/min temperatures (the last sync
+ran while Open-Meteo was unreachable), the feed rebuilds the week live
+from JMA/Open-Meteo for that response only, so temperatures do not
+stay blank until the next 6-hour sync; the calendar itself is left to
+the next sync, and a failed rebuild serves the calendar items as-is.
 
 ```
 GET <web app URL>?action=rss&token=<RSS_TOKEN>
@@ -61,24 +66,6 @@ GET <web app URL>?action=rss&token=<RSS_TOKEN>
   the feed. After the first Web app deployment, pin the deployment
   in the `DEPLOYMENT_ID` / `STAGING_DEPLOYMENT_ID` GitHub secrets so
   CI keeps updating the same deployment (and the same `/exec` URL).
-
-## StatusBoard summary
-
-Today's forecast as small JSON for the owner's StatusBoard widget
-aggregator (statusboard-gas), parsed from today's all-day event title
-in this project's own calendar:
-
-```
-GET <web app URL>?action=statusboard_summary&token=<STATUSBOARD_TOKEN>
-```
-
-Returns `{ok, summary, icon, tempMax, tempMin, precipChance, asOf}`
-(Asia/Tokyo ISO 8601 `asOf`); parts the title does not carry, and a
-missing today event, read as `null`. Guarded by the dedicated
-`STATUSBOARD_TOKEN` script property and fails closed: while unset or
-on mismatch the answer is exactly `{ok:false}`. Set the property in
-the Apps Script editor (same value the aggregator presents); the
-value never goes in this repository.
 
 ## Operations
 
