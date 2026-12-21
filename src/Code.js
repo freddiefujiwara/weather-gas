@@ -542,8 +542,80 @@ export const preservePreviousTemps = (summaries, previousByDate) => {
 
 // --- GAS runtime ---
 
+// --- UrlFetch usage meter ---
+// Counts UrlFetchApp.fetch / fetchAll calls per Pacific-time day in
+// script properties (urlfetch_count_YYYY-MM-DD, last 14 days kept),
+// so daily quota consumption can be read back via
+// action=urlfetch_stats. Metering is best-effort: any failure is
+// swallowed and never blocks the real request, and metering itself
+// uses no UrlFetch.
+export const urlFetchPacificDate_ = (date = new Date()) => {
+try {
+if (typeof Utilities !== 'undefined' && Utilities
+&& typeof Utilities.formatDate === 'function') {
+return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+}
+} catch (e) { /* fall through to Intl */ }
+const parts = new Intl.DateTimeFormat('en-CA', {
+timeZone: 'America/Los_Angeles',
+year: 'numeric', month: '2-digit', day: '2-digit',
+}).formatToParts(date);
+const part = (type) => parts.find((p) => p.type === type).value;
+return `${part('year')}-${part('month')}-${part('day')}`;
+};
+
+export const recordUrlFetch_ = (count = 1) => {
+try {
+const n = Math.floor(Number(count));
+if (!Number.isFinite(n) || n <= 0) return;
+const props = PropertiesService.getScriptProperties();
+const today = urlFetchPacificDate_();
+const key = `urlfetch_count_${today}`;
+const current = parseInt(props.getProperty(key), 10);
+props.setProperty(key, String((Number.isFinite(current) && current > 0 ? current : 0) + n));
+try {
+if (typeof props.getProperties === 'function'
+&& typeof props.deleteProperty === 'function') {
+const cutoffDate = new Date(`${today}T00:00:00Z`);
+cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+const cutoff = cutoffDate.toISOString().slice(0, 10);
+Object.keys(props.getProperties() || {}).forEach((k) => {
+const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+if (m && m[1] < cutoff) props.deleteProperty(k);
+});
+}
+} catch (e) { /* cleanup is best-effort */ }
+} catch (e) { /* metering must never block the real request */ }
+};
+
+export const getUrlFetchStats_ = () => {
+const counts = {};
+try {
+const all = PropertiesService.getScriptProperties().getProperties() || {};
+Object.keys(all).sort().forEach((k) => {
+const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+if (!m) return;
+const n = parseInt(all[k], 10);
+if (Number.isFinite(n)) counts[m[1]] = n;
+});
+} catch (e) { /* return whatever was collected */ }
+return { ok: true, counts };
+};
+
+export const meteredUrlFetch_ = (url, options) => {
+recordUrlFetch_(1);
+return options === undefined
+? UrlFetchApp.fetch(url)
+: UrlFetchApp.fetch(url, options);
+};
+
+export const meteredUrlFetchAll_ = (requests) => {
+recordUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+return UrlFetchApp.fetchAll(requests);
+};
+
 const fetchJson_ = (url) => {
-const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true});
+const res = meteredUrlFetch_(url, { muteHttpExceptions: true});
 if (res.getResponseCode()!== 200) {
 throw new Error(`Fetch failed (${res.getResponseCode()}): ${url}`);
 }
@@ -636,6 +708,9 @@ const params = (e && e.parameter) || {};
 if (params.action === 'rss') {
 return serveRss_(params);
 }
+if (params.action === 'urlfetch_stats') {
+return serveUrlFetchStats_(params);
+}
 return createJsonResponse_({ ok: false, error: 'Unknown action.' });
 }
 
@@ -664,6 +739,16 @@ const items = calendar
 .filter((item) => item!== null)
 .sort((a, b) => (a.date < b.date? -1: a.date > b.date? 1: 0));
 return createXmlResponse_(buildRss_(refreshItemsIfTodayTempsMissing_(items, todayKey)));
+};
+
+// Serves action=urlfetch_stats behind the same RSS_TOKEN check as
+// the feed (fails closed when the token is unset or mismatched).
+const serveUrlFetchStats_ = (params) => {
+const expected = PropertiesService.getScriptProperties().getProperty('RSS_TOKEN');
+if (!expected || typeof params.token !== 'string' || params.token !== expected) {
+return createJsonResponse_({ ok: false, error: 'Unauthorized.' });
+}
+return createJsonResponse_(getUrlFetchStats_());
 };
 
 // The feed normally serves the calendar as the 6-hour sync left it.
