@@ -60,6 +60,10 @@ GET <web app URL>?action=rss&token=<RSS_TOKEN>
 - Run `setup()` once in the Apps Script editor to generate
   `RSS_TOKEN` (it is only created when unset). Copy the value from
   Project Settings → Script Properties.
+- `GET <web app URL>?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>`
+  returns the UrlFetch daily counts. It requires the dedicated
+  `URLFETCH_STATS_TOKEN` script property: the RSS token cannot read
+  it, and while the dedicated token is unset it fails closed.
 - Serving the feed requires a Web app deployment. `appsscript.json`
   declares `"webapp": {"access": "ANYONE_ANONYMOUS", "executeAs":
   "USER_DEPLOYING"}`; the token in the URL is what actually guards

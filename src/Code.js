@@ -542,8 +542,179 @@ export const preservePreviousTemps = (summaries, previousByDate) => {
 
 // --- GAS runtime ---
 
+// --- UrlFetch usage meter ---
+// Counts UrlFetchApp.fetch / fetchAll calls per Pacific-time day
+// (urlfetch_count_YYYY-MM-DD in script properties, last 14 days
+// kept; fetchAll counts once per request), so daily quota
+// consumption can be read back via action=urlfetch_stats. Counts
+// are buffered in memory for the life of one execution and written
+// to script properties only on flush: when 50 are pending, when a
+// fetch happens 10+ seconds after the first pending count AND at
+// least 20 are pending, before urlfetch_stats is read (regardless
+// of the pending count), and at the exit of the main entry points
+// only when at least 20 are pending (flushUrlFetchCountAtExit_ in a
+// finally). A flush is one getProperty + one setProperty per
+// pending day (normally one day), under the script lock so
+// concurrent executions cannot overwrite each other's increment; if
+// the lock cannot be taken quickly the pending counts are discarded
+// instead of blocking. Best-effort undercounting is accepted by
+// design: an execution that fetched fewer than 20 times writes
+// nothing at exit (its counts are discarded, so small executions
+// cause no Properties read/write at all), and lock contention
+// discards counts too. The meter reports a lower bound, never an
+// exact total. Metering failures are swallowed and never block the
+// real request, metering itself uses no UrlFetch, and pending
+// counts that could not be flushed for other reasons stay in memory
+// for a later flush. The readout requires the dedicated
+// URLFETCH_STATS_TOKEN; the RSS token cannot read the aggregate.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSince_ = 0;
+export const urlFetchPacificDate_ = (date = new Date()) => {
+try {
+if (typeof Utilities !== 'undefined' && Utilities
+&& typeof Utilities.formatDate === 'function') {
+return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+}
+} catch (e) { /* fall through to Intl */ }
+const parts = new Intl.DateTimeFormat('en-CA', {
+timeZone: 'America/Los_Angeles',
+year: 'numeric', month: '2-digit', day: '2-digit',
+}).formatToParts(date);
+const part = (type) => parts.find((p) => p.type === type).value;
+return `${part('year')}-${part('month')}-${part('day')}`;
+};
+
+const discardUrlFetchPending_ = () => {
+urlFetchPending_ = {};
+urlFetchPendingTotal_ = 0;
+urlFetchPendingSince_ = 0;
+};
+
+export const flushUrlFetchCount_ = () => {
+let lock = null;
+let locked = false;
+try {
+if (urlFetchPendingTotal_ <= 0) return;
+// Serialize the get+set below across concurrent executions so
+// increments cannot overwrite each other. Short tryLock only:
+// metering must not block the real work, so on contention the
+// pending counts are discarded (best-effort undercount). Where
+// LockService is unavailable (unit tests), flush unlocked.
+try {
+if (typeof LockService !== 'undefined' && LockService
+&& typeof LockService.getScriptLock === 'function') {
+lock = LockService.getScriptLock();
+if (lock && typeof lock.tryLock === 'function') {
+if (!lock.tryLock(1000)) {
+discardUrlFetchPending_();
+return;
+}
+locked = true;
+}
+}
+} catch (e) { lock = null; locked = false; }
+try {
+const props = PropertiesService.getScriptProperties();
+Object.keys(urlFetchPending_).forEach((day) => {
+const n = urlFetchPending_[day];
+const key = `urlfetch_count_${day}`;
+const current = parseInt(props.getProperty(key), 10);
+props.setProperty(key, String((Number.isFinite(current) && current > 0 ? current : 0) + n));
+delete urlFetchPending_[day];
+urlFetchPendingTotal_ -= n;
+});
+urlFetchPendingSince_ = 0;
+try {
+if (typeof props.getProperties === 'function'
+&& typeof props.deleteProperty === 'function') {
+const today = urlFetchPacificDate_();
+const cutoffDate = new Date(`${today}T00:00:00Z`);
+cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+const cutoff = cutoffDate.toISOString().slice(0, 10);
+Object.keys(props.getProperties() || {}).forEach((k) => {
+const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+if (m && m[1] < cutoff) props.deleteProperty(k);
+});
+}
+} catch (e) { /* cleanup is best-effort */ }
+} finally {
+if (locked && lock && typeof lock.releaseLock === 'function') {
+try { lock.releaseLock(); } catch (e) { /* ignore */ }
+}
+}
+} catch (e) {
+// Keep whatever is still pending; retry on a later flush, but not
+// on every fetch in between.
+urlFetchPendingSince_ = Date.now();
+}
+};
+
+// Entry-point exit flush: only 20+ pending counts are worth a
+// Properties read/write. Fewer are discarded, so an execution that
+// fetched once (or a handful of times) touches Properties not at
+// all for metering. Best-effort undercount by design (see above);
+// urlfetch_stats still flushes regardless of the count.
+export const flushUrlFetchCountAtExit_ = () => {
+try {
+if (urlFetchPendingTotal_ < 20) {
+discardUrlFetchPending_();
+return;
+}
+} catch (e) { /* fall through to the flush below */ }
+flushUrlFetchCount_();
+};
+
+export const recordUrlFetch_ = (count = 1) => {
+try {
+const n = Math.floor(Number(count));
+if (!Number.isFinite(n) || n <= 0) return;
+const now = Date.now();
+if (urlFetchPendingTotal_ <= 0) urlFetchPendingSince_ = now;
+const day = urlFetchPacificDate_();
+urlFetchPending_[day] = (urlFetchPending_[day] || 0) + n;
+urlFetchPendingTotal_ += n;
+if (urlFetchPendingTotal_ >= 50
+|| (urlFetchPendingTotal_ >= 20 && now - urlFetchPendingSince_ >= 10000)) {
+flushUrlFetchCount_();
+}
+} catch (e) { /* metering must never block the real request */ }
+};
+
+export const getUrlFetchStats_ = () => {
+flushUrlFetchCount_();
+const counts = {};
+try {
+const all = PropertiesService.getScriptProperties().getProperties() || {};
+Object.keys(all).sort().forEach((k) => {
+const m = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+if (!m) return;
+const n = parseInt(all[k], 10);
+if (Number.isFinite(n)) counts[m[1]] = n;
+});
+} catch (e) { /* return whatever was collected */ }
+// Anything still pending could not be flushed; count it in memory
+// so the readout is not short by that much.
+Object.keys(urlFetchPending_).forEach((day) => {
+counts[day] = (counts[day] || 0) + urlFetchPending_[day];
+});
+return { ok: true, counts };
+};
+
+export const meteredUrlFetch_ = (url, options) => {
+recordUrlFetch_(1);
+return options === undefined
+? UrlFetchApp.fetch(url)
+: UrlFetchApp.fetch(url, options);
+};
+
+export const meteredUrlFetchAll_ = (requests) => {
+recordUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+return UrlFetchApp.fetchAll(requests);
+};
+
 const fetchJson_ = (url) => {
-const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true});
+const res = meteredUrlFetch_(url, { muteHttpExceptions: true});
 if (res.getResponseCode()!== 200) {
 throw new Error(`Fetch failed (${res.getResponseCode()}): ${url}`);
 }
@@ -592,6 +763,14 @@ return id;
 };
 
 export const syncWeatherCalendar = () => {
+try {
+return syncWeatherCalendar_();
+} finally {
+flushUrlFetchCountAtExit_();
+}
+};
+
+const syncWeatherCalendar_ = () => {
 const jma = fetchJson_(JMA_FORECAST_URL);
 let openMeteo = null;
 try {
@@ -632,9 +811,20 @@ description: '川口市の天気予報（当日〜7日分、気象庁／Open-Met
 };
 
 export function doGet(e) {
+try {
+return doGet_(e);
+} finally {
+flushUrlFetchCountAtExit_();
+}
+}
+
+function doGet_(e) {
 const params = (e && e.parameter) || {};
 if (params.action === 'rss') {
 return serveRss_(params);
+}
+if (params.action === 'urlfetch_stats') {
+return serveUrlFetchStats_(params);
 }
 return createJsonResponse_({ ok: false, error: 'Unknown action.' });
 }
@@ -664,6 +854,18 @@ const items = calendar
 .filter((item) => item!== null)
 .sort((a, b) => (a.date < b.date? -1: a.date > b.date? 1: 0));
 return createXmlResponse_(buildRss_(refreshItemsIfTodayTempsMissing_(items, todayKey)));
+};
+
+// Serves action=urlfetch_stats behind the dedicated
+// URLFETCH_STATS_TOKEN only: the feed's RSS_TOKEN does not unlock
+// the aggregate, and while the dedicated token is unset the
+// readout fails closed.
+const serveUrlFetchStats_ = (params) => {
+const expected = PropertiesService.getScriptProperties().getProperty('URLFETCH_STATS_TOKEN');
+if (!expected || typeof params.token !== 'string' || params.token !== expected) {
+return createJsonResponse_({ ok: false, error: 'Unauthorized.' });
+}
+return createJsonResponse_(getUrlFetchStats_());
 };
 
 // The feed normally serves the calendar as the 6-hour sync left it.
