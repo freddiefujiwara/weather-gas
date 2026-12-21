@@ -543,12 +543,22 @@ export const preservePreviousTemps = (summaries, previousByDate) => {
 // --- GAS runtime ---
 
 // --- UrlFetch usage meter ---
-// Counts UrlFetchApp.fetch / fetchAll calls per Pacific-time day in
-// script properties (urlfetch_count_YYYY-MM-DD, last 14 days kept),
-// so daily quota consumption can be read back via
-// action=urlfetch_stats. Metering is best-effort: any failure is
-// swallowed and never blocks the real request, and metering itself
-// uses no UrlFetch.
+// Counts UrlFetchApp.fetch / fetchAll calls per Pacific-time day
+// (urlfetch_count_YYYY-MM-DD in script properties, last 14 days
+// kept; fetchAll counts once per request), so daily quota
+// consumption can be read back via action=urlfetch_stats. Counts
+// are buffered in memory for the life of one execution and written
+// to script properties only on flush: when 50 are pending, when a
+// fetch happens 10+ seconds after the first pending count, before
+// urlfetch_stats is read, and at the exit of the main entry points
+// (flushUrlFetchCount_ in a finally). A flush is one getProperty +
+// one setProperty per pending day (normally one day). Metering is
+// best-effort: any failure is swallowed and never blocks the real
+// request, metering itself uses no UrlFetch, and pending counts
+// that could not be flushed stay in memory for a later flush.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSince_ = 0;
 export const urlFetchPacificDate_ = (date = new Date()) => {
 try {
 if (typeof Utilities !== 'undefined' && Utilities
@@ -564,18 +574,23 @@ const part = (type) => parts.find((p) => p.type === type).value;
 return `${part('year')}-${part('month')}-${part('day')}`;
 };
 
-export const recordUrlFetch_ = (count = 1) => {
+export const flushUrlFetchCount_ = () => {
 try {
-const n = Math.floor(Number(count));
-if (!Number.isFinite(n) || n <= 0) return;
+if (urlFetchPendingTotal_ <= 0) return;
 const props = PropertiesService.getScriptProperties();
-const today = urlFetchPacificDate_();
-const key = `urlfetch_count_${today}`;
+Object.keys(urlFetchPending_).forEach((day) => {
+const n = urlFetchPending_[day];
+const key = `urlfetch_count_${day}`;
 const current = parseInt(props.getProperty(key), 10);
 props.setProperty(key, String((Number.isFinite(current) && current > 0 ? current : 0) + n));
+delete urlFetchPending_[day];
+urlFetchPendingTotal_ -= n;
+});
+urlFetchPendingSince_ = 0;
 try {
 if (typeof props.getProperties === 'function'
 && typeof props.deleteProperty === 'function') {
+const today = urlFetchPacificDate_();
 const cutoffDate = new Date(`${today}T00:00:00Z`);
 cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
 const cutoff = cutoffDate.toISOString().slice(0, 10);
@@ -585,10 +600,30 @@ if (m && m[1] < cutoff) props.deleteProperty(k);
 });
 }
 } catch (e) { /* cleanup is best-effort */ }
+} catch (e) {
+// Keep whatever is still pending; retry on a later flush, but not
+// on every fetch in between.
+urlFetchPendingSince_ = Date.now();
+}
+};
+
+export const recordUrlFetch_ = (count = 1) => {
+try {
+const n = Math.floor(Number(count));
+if (!Number.isFinite(n) || n <= 0) return;
+const now = Date.now();
+if (urlFetchPendingTotal_ <= 0) urlFetchPendingSince_ = now;
+const day = urlFetchPacificDate_();
+urlFetchPending_[day] = (urlFetchPending_[day] || 0) + n;
+urlFetchPendingTotal_ += n;
+if (urlFetchPendingTotal_ >= 50 || now - urlFetchPendingSince_ >= 10000) {
+flushUrlFetchCount_();
+}
 } catch (e) { /* metering must never block the real request */ }
 };
 
 export const getUrlFetchStats_ = () => {
+flushUrlFetchCount_();
 const counts = {};
 try {
 const all = PropertiesService.getScriptProperties().getProperties() || {};
@@ -599,6 +634,11 @@ const n = parseInt(all[k], 10);
 if (Number.isFinite(n)) counts[m[1]] = n;
 });
 } catch (e) { /* return whatever was collected */ }
+// Anything still pending could not be flushed; count it in memory
+// so the readout is not short by that much.
+Object.keys(urlFetchPending_).forEach((day) => {
+counts[day] = (counts[day] || 0) + urlFetchPending_[day];
+});
 return { ok: true, counts };
 };
 
@@ -664,6 +704,14 @@ return id;
 };
 
 export const syncWeatherCalendar = () => {
+try {
+return syncWeatherCalendar_();
+} finally {
+flushUrlFetchCount_();
+}
+};
+
+const syncWeatherCalendar_ = () => {
 const jma = fetchJson_(JMA_FORECAST_URL);
 let openMeteo = null;
 try {
@@ -704,6 +752,14 @@ description: '川口市の天気予報（当日〜7日分、気象庁／Open-Met
 };
 
 export function doGet(e) {
+try {
+return doGet_(e);
+} finally {
+flushUrlFetchCount_();
+}
+}
+
+function doGet_(e) {
 const params = (e && e.parameter) || {};
 if (params.action === 'rss') {
 return serveRss_(params);
