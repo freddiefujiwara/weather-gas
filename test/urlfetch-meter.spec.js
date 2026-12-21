@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { doGet, flushUrlFetchCount_, meteredUrlFetch_, meteredUrlFetchAll_, recordUrlFetch_ } from "../src/Code.js";
+import { doGet, flushUrlFetchCount_, flushUrlFetchCountAtExit_, meteredUrlFetch_, meteredUrlFetchAll_, recordUrlFetch_ } from "../src/Code.js";
 
 // Dummy values only.
 let store;
@@ -10,7 +10,7 @@ vi.useFakeTimers();
 // 2026-12-22 05:00 JST = 2026-12-21 12:00 PST (Pacific date differs).
 vi.setSystemTime(new Date("2026-12-22T05:00:00+09:00"));
 setProperty = vi.fn((k, v) => { store[k] = v; });
-store = { RSS_TOKEN: "test-token" };
+store = { RSS_TOKEN: "test-token", URLFETCH_STATS_TOKEN: "stats-token" };
 global.PropertiesService = {
 getScriptProperties: () => ({
 getProperty: (k) => (k in store ? store[k] : null),
@@ -31,9 +31,10 @@ content,
 setMimeType() { return this; },
 })),
 };
+delete global.LockService;
 // Clear any pending counts left by a previous test, then start clean.
 flushUrlFetchCount_();
-store = { RSS_TOKEN: "test-token" };
+store = { RSS_TOKEN: "test-token", URLFETCH_STATS_TOKEN: "stats-token" };
 setProperty.mockClear();
 });
 
@@ -68,14 +69,64 @@ meteredUrlFetch_("https://example.com/");
 expect(store["urlfetch_count_2026-12-21"]).toBe("50");
 });
 
-it("flushes on the first fetch 10+ seconds after the first pending count", () => {
+it("flushes after 10+ seconds only once 20 are pending", () => {
 meteredUrlFetch_("https://example.com/");
-vi.setSystemTime(new Date("2026-12-22T05:00:09+09:00"));
-meteredUrlFetch_("https://example.com/");
-expect(store["urlfetch_count_2026-12-21"]).toBeUndefined();
 vi.setSystemTime(new Date("2026-12-22T05:00:10+09:00"));
 meteredUrlFetch_("https://example.com/");
-expect(store["urlfetch_count_2026-12-21"]).toBe("3");
+// 10 seconds elapsed but only 2 pending: no Properties write.
+expect(store["urlfetch_count_2026-12-21"]).toBeUndefined();
+expect(setProperty).not.toHaveBeenCalled();
+recordUrlFetch_(17); // 19 pending, still below the threshold
+expect(store["urlfetch_count_2026-12-21"]).toBeUndefined();
+meteredUrlFetch_("https://example.com/"); // 20 pending and 10+ seconds
+expect(store["urlfetch_count_2026-12-21"]).toBe("20");
+});
+
+it("discards fewer than 20 pending at exit, flushes 20 or more", () => {
+meteredUrlFetch_("https://example.com/");
+flushUrlFetchCountAtExit_();
+expect(store["urlfetch_count_2026-12-21"]).toBeUndefined();
+expect(setProperty).not.toHaveBeenCalled();
+recordUrlFetch_(20);
+flushUrlFetchCountAtExit_();
+expect(store["urlfetch_count_2026-12-21"]).toBe("20");
+});
+
+it("flushes under the script lock and releases it", () => {
+const tryLock = vi.fn(() => true);
+const releaseLock = vi.fn();
+global.LockService = { getScriptLock: () => ({ tryLock, releaseLock }) };
+recordUrlFetch_(2);
+flushUrlFetchCount_();
+expect(tryLock).toHaveBeenCalledWith(1000);
+expect(store["urlfetch_count_2026-12-21"]).toBe("2");
+expect(releaseLock).toHaveBeenCalledTimes(1);
+});
+
+it("discards pending without writing when the lock is contended", () => {
+global.LockService = {
+getScriptLock: () => ({ tryLock: () => false, releaseLock: vi.fn() }),
+};
+recordUrlFetch_(3);
+flushUrlFetchCount_();
+expect(store["urlfetch_count_2026-12-21"]).toBeUndefined();
+expect(setProperty).not.toHaveBeenCalled();
+delete global.LockService;
+flushUrlFetchCount_();
+expect(store["urlfetch_count_2026-12-21"]).toBeUndefined();
+});
+
+it("flushes unlocked when LockService is unavailable or throws", () => {
+delete global.LockService;
+recordUrlFetch_(1);
+flushUrlFetchCount_();
+expect(store["urlfetch_count_2026-12-21"]).toBe("1");
+global.LockService = {
+getScriptLock: () => { throw new Error("no lock service"); },
+};
+recordUrlFetch_(1);
+expect(() => flushUrlFetchCount_()).not.toThrow();
+expect(store["urlfetch_count_2026-12-21"]).toBe("2");
 });
 
 it("prunes keys older than the last 14 days", () => {
@@ -95,10 +146,13 @@ expect(() => meteredUrlFetch_("https://example.com/")).not.toThrow();
 expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
 });
 
-it("serves action=urlfetch_stats behind the RSS_TOKEN check", () => {
+it("serves action=urlfetch_stats only behind URLFETCH_STATS_TOKEN", () => {
 store["urlfetch_count_2026-12-20"] = "4";
 store["urlfetch_count_2026-12-21"] = "2";
-const ok = doGet({ parameter: { action: "urlfetch_stats", token: "test-token" } });
+// The RSS token must not unlock the aggregate.
+const rss = doGet({ parameter: { action: "urlfetch_stats", token: "test-token" } });
+expect(JSON.parse(rss.content)).toEqual({ ok: false, error: "Unauthorized." });
+const ok = doGet({ parameter: { action: "urlfetch_stats", token: "stats-token" } });
 expect(JSON.parse(ok.content)).toEqual({
 ok: true,
 counts: { "2026-12-20": 4, "2026-12-21": 2 },
@@ -107,17 +161,30 @@ const ng = doGet({ parameter: { action: "urlfetch_stats", token: "wrong" } });
 expect(JSON.parse(ng.content)).toEqual({ ok: false, error: "Unauthorized." });
 });
 
-it("flushes pending counts before the urlfetch_stats readout and at doGet exit", () => {
+it("fails urlfetch_stats closed while URLFETCH_STATS_TOKEN is unset", () => {
+delete store.URLFETCH_STATS_TOKEN;
+store["urlfetch_count_2026-12-21"] = "7";
+for (const token of ["test-token", "stats-token", "anything"]) {
+const res = doGet({ parameter: { action: "urlfetch_stats", token } });
+expect(JSON.parse(res.content)).toEqual({ ok: false, error: "Unauthorized." });
+}
+});
+
+it("flushes pending before urlfetch_stats, discards <20 at doGet exit", () => {
 meteredUrlFetch_("https://example.com/");
-const ok = doGet({ parameter: { action: "urlfetch_stats", token: "test-token" } });
+// The stats readout flushes regardless of the pending count.
+const ok = doGet({ parameter: { action: "urlfetch_stats", token: "stats-token" } });
 expect(JSON.parse(ok.content)).toEqual({
 ok: true,
 counts: { "2026-12-21": 1 },
 });
 expect(store["urlfetch_count_2026-12-21"]).toBe("1");
 meteredUrlFetch_("https://example.com/");
-expect(store["urlfetch_count_2026-12-21"]).toBe("1");
 doGet({ parameter: { action: "unknown" } });
-expect(store["urlfetch_count_2026-12-21"]).toBe("2");
+// A single pending fetch at exit is discarded, not written.
+expect(store["urlfetch_count_2026-12-21"]).toBe("1");
+recordUrlFetch_(20);
+doGet({ parameter: { action: "unknown" } });
+expect(store["urlfetch_count_2026-12-21"]).toBe("21");
 });
 });

@@ -549,13 +549,24 @@ export const preservePreviousTemps = (summaries, previousByDate) => {
 // consumption can be read back via action=urlfetch_stats. Counts
 // are buffered in memory for the life of one execution and written
 // to script properties only on flush: when 50 are pending, when a
-// fetch happens 10+ seconds after the first pending count, before
-// urlfetch_stats is read, and at the exit of the main entry points
-// (flushUrlFetchCount_ in a finally). A flush is one getProperty +
-// one setProperty per pending day (normally one day). Metering is
-// best-effort: any failure is swallowed and never blocks the real
-// request, metering itself uses no UrlFetch, and pending counts
-// that could not be flushed stay in memory for a later flush.
+// fetch happens 10+ seconds after the first pending count AND at
+// least 20 are pending, before urlfetch_stats is read (regardless
+// of the pending count), and at the exit of the main entry points
+// only when at least 20 are pending (flushUrlFetchCountAtExit_ in a
+// finally). A flush is one getProperty + one setProperty per
+// pending day (normally one day), under the script lock so
+// concurrent executions cannot overwrite each other's increment; if
+// the lock cannot be taken quickly the pending counts are discarded
+// instead of blocking. Best-effort undercounting is accepted by
+// design: an execution that fetched fewer than 20 times writes
+// nothing at exit (its counts are discarded, so small executions
+// cause no Properties read/write at all), and lock contention
+// discards counts too. The meter reports a lower bound, never an
+// exact total. Metering failures are swallowed and never block the
+// real request, metering itself uses no UrlFetch, and pending
+// counts that could not be flushed for other reasons stay in memory
+// for a later flush. The readout requires the dedicated
+// URLFETCH_STATS_TOKEN; the RSS token cannot read the aggregate.
 let urlFetchPending_ = {};
 let urlFetchPendingTotal_ = 0;
 let urlFetchPendingSince_ = 0;
@@ -574,9 +585,36 @@ const part = (type) => parts.find((p) => p.type === type).value;
 return `${part('year')}-${part('month')}-${part('day')}`;
 };
 
+const discardUrlFetchPending_ = () => {
+urlFetchPending_ = {};
+urlFetchPendingTotal_ = 0;
+urlFetchPendingSince_ = 0;
+};
+
 export const flushUrlFetchCount_ = () => {
+let lock = null;
+let locked = false;
 try {
 if (urlFetchPendingTotal_ <= 0) return;
+// Serialize the get+set below across concurrent executions so
+// increments cannot overwrite each other. Short tryLock only:
+// metering must not block the real work, so on contention the
+// pending counts are discarded (best-effort undercount). Where
+// LockService is unavailable (unit tests), flush unlocked.
+try {
+if (typeof LockService !== 'undefined' && LockService
+&& typeof LockService.getScriptLock === 'function') {
+lock = LockService.getScriptLock();
+if (lock && typeof lock.tryLock === 'function') {
+if (!lock.tryLock(1000)) {
+discardUrlFetchPending_();
+return;
+}
+locked = true;
+}
+}
+} catch (e) { lock = null; locked = false; }
+try {
 const props = PropertiesService.getScriptProperties();
 Object.keys(urlFetchPending_).forEach((day) => {
 const n = urlFetchPending_[day];
@@ -600,11 +638,31 @@ if (m && m[1] < cutoff) props.deleteProperty(k);
 });
 }
 } catch (e) { /* cleanup is best-effort */ }
+} finally {
+if (locked && lock && typeof lock.releaseLock === 'function') {
+try { lock.releaseLock(); } catch (e) { /* ignore */ }
+}
+}
 } catch (e) {
 // Keep whatever is still pending; retry on a later flush, but not
 // on every fetch in between.
 urlFetchPendingSince_ = Date.now();
 }
+};
+
+// Entry-point exit flush: only 20+ pending counts are worth a
+// Properties read/write. Fewer are discarded, so an execution that
+// fetched once (or a handful of times) touches Properties not at
+// all for metering. Best-effort undercount by design (see above);
+// urlfetch_stats still flushes regardless of the count.
+export const flushUrlFetchCountAtExit_ = () => {
+try {
+if (urlFetchPendingTotal_ < 20) {
+discardUrlFetchPending_();
+return;
+}
+} catch (e) { /* fall through to the flush below */ }
+flushUrlFetchCount_();
 };
 
 export const recordUrlFetch_ = (count = 1) => {
@@ -616,7 +674,8 @@ if (urlFetchPendingTotal_ <= 0) urlFetchPendingSince_ = now;
 const day = urlFetchPacificDate_();
 urlFetchPending_[day] = (urlFetchPending_[day] || 0) + n;
 urlFetchPendingTotal_ += n;
-if (urlFetchPendingTotal_ >= 50 || now - urlFetchPendingSince_ >= 10000) {
+if (urlFetchPendingTotal_ >= 50
+|| (urlFetchPendingTotal_ >= 20 && now - urlFetchPendingSince_ >= 10000)) {
 flushUrlFetchCount_();
 }
 } catch (e) { /* metering must never block the real request */ }
@@ -707,7 +766,7 @@ export const syncWeatherCalendar = () => {
 try {
 return syncWeatherCalendar_();
 } finally {
-flushUrlFetchCount_();
+flushUrlFetchCountAtExit_();
 }
 };
 
@@ -755,7 +814,7 @@ export function doGet(e) {
 try {
 return doGet_(e);
 } finally {
-flushUrlFetchCount_();
+flushUrlFetchCountAtExit_();
 }
 }
 
@@ -797,10 +856,12 @@ const items = calendar
 return createXmlResponse_(buildRss_(refreshItemsIfTodayTempsMissing_(items, todayKey)));
 };
 
-// Serves action=urlfetch_stats behind the same RSS_TOKEN check as
-// the feed (fails closed when the token is unset or mismatched).
+// Serves action=urlfetch_stats behind the dedicated
+// URLFETCH_STATS_TOKEN only: the feed's RSS_TOKEN does not unlock
+// the aggregate, and while the dedicated token is unset the
+// readout fails closed.
 const serveUrlFetchStats_ = (params) => {
-const expected = PropertiesService.getScriptProperties().getProperty('RSS_TOKEN');
+const expected = PropertiesService.getScriptProperties().getProperty('URLFETCH_STATS_TOKEN');
 if (!expected || typeof params.token !== 'string' || params.token !== expected) {
 return createJsonResponse_({ ok: false, error: 'Unauthorized.' });
 }
