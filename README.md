@@ -9,6 +9,9 @@ next 7 days — so the forecast sits right next to the day's schedule.
 - Title: weather icon + condition, max/min temperature, max precipitation
   probability (e.g. `🌥️ くもり 昼前 から 晴れ 20°/8° 💧10%`)
 - Description:
+  - A link to Yahoo! Weather's Kawaguchi City page
+    (`https://weather.yahoo.co.jp/weather/jp/11/4310/11203.html`),
+    so the detailed forecast is one tap away from the event
   - JMA (気象庁） details for 埼玉県南部: weather text, wind, and 6-hour
     precipitation probabilities for today/tomorrow; for later days the
     weekly forecast's probability, reliability (A/B/C) and the 熊谷

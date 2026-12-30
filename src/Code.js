@@ -11,6 +11,9 @@
 // tomorrow's min/max temperatures (point: 熊谷).
 // Weekly report: weather codes, daily precipitation probability,
 // reliability and temperature ranges (point: 熊谷) for the days after.
+// Each event description starts with a link to Yahoo! Weather's
+// Kawaguchi City page, so the detailed forecast is one tap away
+// from the calendar event. It is a link only, not a data source.
 // - Open-Meteo (free, no key) pinpoint forecast for Kawaguchi City:
 // daily max/min temperature and hourly temperature / precipitation
 // probability / precipitation. Optional enrichment: the fetch is
@@ -49,6 +52,10 @@
 const JMA_FORECAST_URL =
 'https://www.jma.go.jp/bosai/forecast/data/forecast/110000.json';
 const JMA_AREA_CODE = '110010'; // 埼玉県南部 (includes Kawaguchi City)
+
+// Yahoo! Weather pinpoint page for Kawaguchi City (link only).
+const YAHOO_WEATHER_KAWAGUCHI_URL =
+'https://weather.yahoo.co.jp/weather/jp/11/4310/11203.html';
 
 // Kawaguchi City Hall: 35.8077, 139.7243
 const OPEN_METEO_URL =
@@ -456,6 +463,8 @@ const summarizeForecastDescription = (
   reportDatetime,
 ) => {
   const lines = [];
+  lines.push(`Yahoo!天気（川口市）：${YAHOO_WEATHER_KAWAGUCHI_URL}`);
+  lines.push('');
   lines.push('[気象庁：埼玉県南部]');
   if (detailText) lines.push(`天気：${detailText}`);
   else lines.push(`天気：${info.label}（週間予報）`);

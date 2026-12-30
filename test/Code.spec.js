@@ -130,6 +130,14 @@ expect(summaries[0].date).toBe("2026-11-13");
 expect(summaries[6].date).toBe("2026-11-19");
 });
 
+it("starts every description with the Yahoo! Weather Kawaguchi link", () => {
+for (const day of summaries) {
+expect(day.description.startsWith(
+"Yahoo!天気（川口市）：https://weather.yahoo.co.jp/weather/jp/11/4310/11203.html\n\n[気象庁：埼玉県南部]"
+)).toBe(true);
+}
+});
+
 it("uses short-term JMA text, Open-Meteo temps and max 6h pop for today", () => {
 expect(summaries[0].title).toBe("🌥️ くもり 昼前 から 晴れ 20°/8° 💧10%");
 expect(summaries[0].description).toContain("降水確率：0〜6時 10% / 6〜12時 0% / 12〜18時 0% / 18〜24時 10%");
